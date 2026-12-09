@@ -3,8 +3,8 @@ name: Confluence Weekly2 Report
 on:
   workflow_dispatch:
   schedule:
-    # 台灣時間週一 21:00 = UTC 時間 13:00
-    - cron: '0 13 * * 1'
+    # 台灣時間週一 13:00 (下午 1 點) = UTC 時間 05:00
+    - cron: '0 5 * * 1'
 
 jobs:
   build:
