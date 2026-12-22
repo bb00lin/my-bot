@@ -34,6 +34,93 @@ if not raw_url or not ADMIN_EMAIL or not ADMIN_TOKEN:
 
 ADMIN_AUTH = HTTPBasicAuth(ADMIN_EMAIL, ADMIN_TOKEN)
 
+# Confluence REST v1 的 content 讀取/更新端點已被 Atlassian 移除 (HTTP 410)，頁面與附件清單一律走 v2。
+# 附件上傳在 v2 沒有對應端點，仍使用 v1 的 /child/attachment。
+CONF_V2 = f"{JIRA_URL}/wiki/api/v2"
+
+
+def conf_find_page(title):
+    """依標題找頁面，回傳 (page, error)。page 維持舊 v1 呼叫端使用的欄位形狀。"""
+    try:
+        res = requests.get(
+            f"{CONF_V2}/pages",
+            params={"title": title, "body-format": "storage", "limit": 5},
+            auth=ADMIN_AUTH, timeout=30,
+        )
+    except Exception as e:
+        return None, f"連線 Confluence 失敗: {e}"
+    if res.status_code != 200:
+        return None, f"API 請求被 Confluence 拒絕！(狀態碼: {res.status_code}) {res.text[:200]}"
+    data = res.json()
+    pages = data.get("results", [])
+    if not pages:
+        return None, None
+    pg = pages[0]
+    webui = (pg.get("_links") or {}).get("webui") or ""
+    base = (data.get("_links") or {}).get("base") or f"{JIRA_URL}/wiki"
+    m = re.match(r"/spaces/([^/]+)/", webui)
+    page = {
+        "id": str(pg["id"]),
+        "title": pg.get("title") or title,
+        "version": {"number": (pg.get("version") or {}).get("number") or 1},
+        "body": {"storage": {"value": ((pg.get("body") or {}).get("storage") or {}).get("value") or ""}},
+        "space": {"key": m.group(1) if m else ""},
+        "url": f"{base}{webui}" if webui else "",
+    }
+    return page, None
+
+
+def conf_update_page(page, html, message=""):
+    """以 v2 API 更新頁面內容（版本號 +1）。"""
+    payload = {
+        "id": page["id"],
+        "status": "current",
+        "title": page["title"],
+        "body": {"representation": "storage", "value": html},
+        "version": {"number": page["version"]["number"] + 1, "message": message},
+    }
+    return requests.put(
+        f"{CONF_V2}/pages/{page['id']}", json=payload, auth=ADMIN_AUTH,
+        headers={"Content-Type": "application/json"}, timeout=60,
+    )
+
+
+def conf_set_page_property(page_id, key, value):
+    """建立或更新頁面屬性 (v2 content properties)，回傳 (changed, error)。"""
+    url = f"{CONF_V2}/pages/{page_id}/properties"
+    cur = requests.get(url, params={"key": key}, auth=ADMIN_AUTH, timeout=20)
+    if cur.status_code != 200:
+        return False, f"{cur.status_code} {cur.text[:150]}"
+    existing = (cur.json().get("results") or [None])[0]
+    if existing is None:
+        res = requests.post(url, json={"key": key, "value": value}, auth=ADMIN_AUTH, timeout=20)
+    elif existing.get("value") == value:
+        return False, None
+    else:
+        next_ver = ((existing.get("version") or {}).get("number") or 1) + 1
+        res = requests.put(
+            f"{url}/{existing['id']}", auth=ADMIN_AUTH, timeout=20,
+            json={"key": key, "value": value, "version": {"number": next_ver}},
+        )
+    if res.status_code in (200, 201):
+        return True, None
+    return False, f"{res.status_code} {res.text[:150]}"
+
+
+def conf_list_attachments(page_id):
+    """列出頁面所有附件 (v2，自動翻頁)。"""
+    out = []
+    url = f"{CONF_V2}/pages/{page_id}/attachments?limit=250"
+    while url:
+        res = requests.get(url, auth=ADMIN_AUTH, timeout=30)
+        if res.status_code != 200:
+            raise RuntimeError(f"讀取附件清單失敗: {res.status_code} {res.text[:150]}")
+        data = res.json()
+        out.extend(data.get("results", []))
+        nxt = (data.get("_links") or {}).get("next")
+        url = f"{JIRA_URL}{nxt}" if nxt else None
+    return out
+
 # 這裡的 Email 就算在 Github Secrets 沒設定，程式也會自動切換成人名搜尋，非常安全
 ACCOUNT_DICT = {
     "Bob Lin": os.environ.get("CONF_USER"),
@@ -508,11 +595,7 @@ def refresh_conf_image_meta(page_id, filenames):
     if not page_id or not wanted:
         return
     try:
-        res = requests.get(
-            f"{JIRA_URL}/wiki/rest/api/content/{page_id}/child/attachment?limit=200&expand=version",
-            auth=ADMIN_AUTH, timeout=30,
-        )
-        results = res.json().get("results", []) if res.status_code == 200 else []
+        results = conf_list_attachments(page_id)
     except Exception as e:
         print(f"  ⚠️ 讀取附件版本失敗: {e}")
         return
@@ -526,7 +609,7 @@ def refresh_conf_image_meta(page_id, filenames):
         meta["version"] = ((att.get("version") or {}).get("number")) or 1
         if meta.get("width") and meta.get("height"):
             continue
-        download = (att.get("_links") or {}).get("download") or ""
+        download = att.get("downloadLink") or (att.get("_links") or {}).get("download") or ""
         if not download:
             continue
         try:
@@ -758,28 +841,14 @@ def ensure_page_editor_v2(page_id):
     """把頁面標記為 Cloud 編輯器；Fabric renderer 才會用 media 節點的原生放大檢視器。"""
     if not page_id:
         return
-    base = f"{JIRA_URL}/wiki/rest/api/content/{page_id}"
     try:
-        cur = requests.get(f"{base}/property/editor", auth=ADMIN_AUTH, timeout=20)
-        if cur.status_code == 200:
-            data = cur.json()
-            if (data.get("value") or "") == "v2":
-                print("  ℹ️ 頁面已是 Cloud 編輯器 (editor=v2)")
-                return
-            next_ver = ((data.get("version") or {}).get("number") or 1) + 1
-            res = requests.put(
-                f"{base}/property/editor", auth=ADMIN_AUTH, timeout=20,
-                json={"key": "editor", "value": "v2", "version": {"number": next_ver}},
-            )
-        else:
-            res = requests.post(
-                f"{base}/property", auth=ADMIN_AUTH, timeout=20,
-                json={"key": "editor", "value": "v2"},
-            )
-        if res.status_code in (200, 201):
+        changed, err = conf_set_page_property(page_id, "editor", "v2")
+        if err:
+            print(f"  ⚠️ 設定 editor=v2 失敗: {err}")
+        elif changed:
             print("  ✅ 已將頁面切為 Cloud 編輯器 (editor=v2)")
         else:
-            print(f"  ⚠️ 設定 editor=v2 失敗: {res.status_code} {res.text[:150]}")
+            print("  ℹ️ 頁面已是 Cloud 編輯器 (editor=v2)")
     except Exception as e:
         print(f"  ⚠️ 設定 editor=v2 例外: {e}")
 
@@ -975,25 +1044,13 @@ def upload_pending_images_to_confluence(page_id):
             if up.status_code in (200, 201):
                 print(f"  ✅ 已上傳 {conf_fn}")
             else:
-                # 檔名可能已存在：嘗試更新既有附件
+                # 檔名可能已存在：PUT 會建立或更新同名附件
                 try:
-                    existing = requests.get(
-                        f"{attach_url}?filename={conf_fn}",
-                        auth=ADMIN_AUTH, timeout=20,
-                    )
-                    results = (existing.json() or {}).get("results", []) if existing.status_code == 200 else []
-                    if results:
-                        att_id = results[0]["id"]
-                        upd = requests.post(
-                            f"{JIRA_URL}/wiki/rest/api/content/{page_id}/child/attachment/{att_id}/data",
-                            auth=ADMIN_AUTH, headers=headers, files=files, timeout=60,
-                        )
-                        if upd.status_code in (200, 201):
-                            print(f"  ✅ 已更新既有附件 {conf_fn}")
-                        else:
-                            print(f"  ⚠️ 更新附件失敗 {conf_fn}: {upd.status_code} {upd.text[:200]}")
+                    upd = requests.put(attach_url, auth=ADMIN_AUTH, headers=headers, files=files, timeout=60)
+                    if upd.status_code in (200, 201):
+                        print(f"  ✅ 已更新既有附件 {conf_fn}")
                     else:
-                        print(f"  ⚠️ 上傳失敗 {conf_fn}: {up.status_code} {up.text[:200]}")
+                        print(f"  ⚠️ 上傳失敗 {conf_fn}: {up.status_code} {up.text[:200]} / 更新: {upd.status_code} {upd.text[:200]}")
                 except Exception as e2:
                     print(f"  ⚠️ 上傳/更新例外 {conf_fn}: {e2}")
         except Exception as e:
@@ -2236,19 +2293,24 @@ def _append_pending_tasks(soup, container, pending_in_progress, pending_waiting,
     container.append(p_spacer)
 
 def run_clear_logic():
+    """回傳 False 代表清除過程失敗（API 錯誤或例外）。"""
     try:
-        api_endpoint = f"{JIRA_URL}/wiki/rest/api/content"
         selected_dates = get_selected_dates()
-        if not selected_dates: return print("⚠️ 未選擇 any 要更新的日期(無法判斷目標頁面)。")
+        if not selected_dates:
+            print("⚠️ 未選擇任何要更新的日期(無法判斷目標頁面)。")
+            return True
 
         target_title = get_target_report_title(selected_dates[0])
         print(f"\n=========================================\n🎯 目標週報頁面: {target_title} (區間清除模式)\n=========================================\n")
         print(f"🔍 正在 Confluence 搜尋頁面...")
-        res = requests.get(api_endpoint, params={"title": target_title, "expand": "body.storage,version"}, auth=ADMIN_AUTH)
-        pages = res.json().get('results', [])
-        if not pages: return print(f"❌ 找不到目標頁面 {target_title}！")
-            
-        page_data = pages[0]
+        page_data, err = conf_find_page(target_title)
+        if err:
+            print(f"❌ {err}")
+            return False
+        if not page_data:
+            print(f"❌ 找不到目標頁面 {target_title}！")
+            return False
+
         page_id = page_data['id']
         html_content = page_data['body']['storage']['value']
         soup = BeautifulSoup(html_content, 'html.parser')
@@ -2326,29 +2388,25 @@ def run_clear_logic():
         
         if page_needs_update:
             print(f"🧹 發現 {cleaned_count} 個日誌區塊/殘留，正在更新至 Confluence...")
-            url = f"{api_endpoint}/{page_id}"
-            
-            payload = {
-                    "version": {"number": page_data['version']['number'] + 1, "minorEdit": SETTINGS.get("minor_edit")},
-                    "title": page_data['title'],
-                    "type": "page",
-                    "body": {"storage": {"value": str(soup), "representation": "storage"}},
-                    "metadata": {
-                        "properties": {
-                            "content-appearance-published": {"value": "full-width"},
-                            "content-appearance-draft": {"value": "full-width"}
-                        }
-                    }
-                }
-            update_res = requests.put(url, json=payload, auth=ADMIN_AUTH, headers={"Content-Type": "application/json"})
-            if update_res.status_code == 200:
-                print("🎉 大功告成！已成功清除本頁所有舊日誌。")
-            else: print(f"❌ 儲存至 Confluence 失敗: {update_res.text}")
+            update_res = conf_update_page(page_data, str(soup), message="Auto clear worklog")
+            if update_res.status_code != 200:
+                print(f"❌ 儲存至 Confluence 失敗: {update_res.status_code} {update_res.text[:300]}")
+                return False
+            print("🎉 大功告成！已成功清除本頁所有舊日誌。")
+            for key in ("content-appearance-published", "content-appearance-draft"):
+                _, perr = conf_set_page_property(page_id, key, "full-width")
+                if perr:
+                    print(f"  ⚠️ 設定全寬版面失敗 ({key}): {perr}")
         else:
             print("📭 頁面乾淨無殘留，無需清除。")
+        return True
 
-    except Exception as e: print(f"\n❌ 程式發生意外錯誤: {e}")
+    except Exception as e:
+        print(f"\n❌ 程式發生意外錯誤: {e}")
+        return False
 
+
+SYNC_RESULT = {"status": None}
 
 def run_sync_logic():
     start_time = time.time()
@@ -2376,15 +2434,16 @@ def run_sync_logic():
             print("=========================================")
             print("🧹 [排程任務] 執行批次寫入前的前置自動清除作業")
             print("=========================================")
-            run_clear_logic()
-            print("\n✅ 前置清除作業完成，準備開始批次寫入...\n")
+            if run_clear_logic():
+                print("\n✅ 前置清除作業完成，準備開始批次寫入...\n")
+            else:
+                print("\n⚠️ 前置清除作業失敗，仍嘗試繼續批次寫入...\n")
 
         if not SETTINGS.get("filter_comment") and not SETTINGS.get("filter_started"):
             sync_status = "error"
             sync_message = "❌ 錯誤：請至少在 settings_daily.json 啟用一種「智慧過濾機制」。"
             return print(sync_message)
 
-        api_endpoint = f"{JIRA_URL}/wiki/rest/api/content"
         selected_dates = get_selected_dates()
         if not selected_dates:
             sync_status = "warning"
@@ -2395,29 +2454,21 @@ def run_sync_logic():
         print(f"\n=========================================\n🎯 目標週報頁面: {target_title}\n=========================================\n")
         
         print(f"🔍 正在 Confluence 搜尋頁面...")
-        res = requests.get(
-            api_endpoint,
-            params={"title": target_title, "expand": "body.storage,version,space"},
-            auth=ADMIN_AUTH,
-        )
-        
-        if res.status_code != 200:
+        page_data, err = conf_find_page(target_title)
+        if err:
             sync_status = "error"
-            print(f"❌ API 請求被 Confluence 拒絕！(狀態碼: {res.status_code})")
-            return
-
-        pages = res.json().get('results', [])
-        if not pages:
+            sync_message = f"❌ {err}"
+            return print(sync_message)
+        if not page_data:
             sync_status = "error"
             sync_message = f"❌ 找不到目標頁面 {target_title}，請先確保週報已建立！"
             return print(sync_message)
-            
-        page_data = pages[0]
+
         page_id = page_data['id']
         set_current_conf_page_id(page_id)
         # 完整 https URL（Gmail 純文字信件會自動變成可點連結）
-        space_key = (page_data.get("space") or {}).get("key") or "teamAioTHW"
-        page_url = f"{JIRA_URL}/wiki/spaces/{space_key}/pages/{page_id}/{quote(target_title, safe='')}"
+        space_key = page_data["space"]["key"] or "teamAioTHW"
+        page_url = page_data["url"] or f"{JIRA_URL}/wiki/spaces/{space_key}/pages/{page_id}/{quote(target_title, safe='')}"
         print(f"🔗 日報頁面: {page_url}")
         html_content = page_data['body']['storage']['value']
         soup = BeautifulSoup(html_content, 'html.parser')
@@ -2631,14 +2682,7 @@ def run_sync_logic():
             print(f"\n💾 發現頁面有變動，正在將最終結果儲存至 Confluence...")
             upload_pending_images_to_confluence(page_id)
             promote_images_to_block_media(soup, page_id)
-            url = f"{api_endpoint}/{page_id}"
-            payload = {
-                "version": {"number": page_data['version']['number'] + 1, "minorEdit": SETTINGS.get("minor_edit")},
-                "title": page_data['title'],
-                "type": "page",
-                "body": {"storage": {"value": str(soup), "representation": "storage"}}
-            }
-            update_res = requests.put(url, json=payload, auth=ADMIN_AUTH, headers={"Content-Type": "application/json"})
+            update_res = conf_update_page(page_data, str(soup), message=update_source_tag)
             if update_res.status_code == 200:
                 ensure_page_editor_v2(page_id)
                 sync_message = (
@@ -2674,8 +2718,9 @@ def run_sync_logic():
                     print(f"✅ 歷史大清洗完畢！共成功拔成了 {cleared_count} 筆殘留的 Jira 週報連動紀錄。")
             else:
                 sync_status = "error"
-                sync_message = f"❌ 儲存至 Confluence 失敗。\n🔗 日報頁面: {page_url}"
-                print(f"🔗 日報頁面: {page_url}")
+                sync_message = f"❌ 儲存至 Confluence 失敗 (狀態碼: {update_res.status_code})。\n🔗 日報頁面: {page_url}"
+                print(sync_message)
+                print(update_res.text[:500])
         else:
             sync_status = "warning"
             sync_message = f"📭 執行完畢，沒有找到需要變動的紀錄。\n🔗 日報頁面: {page_url}"
@@ -2706,6 +2751,10 @@ def run_sync_logic():
                     line_bot_api.push_message(admin_user_id, TextSendMessage(text=admin_copy_message))
             except Exception as e: print(f"❌ LINE 推播回報發送失敗: {e}")
 
+        SYNC_RESULT["status"] = sync_status
+
 if __name__ == "__main__":
-    print("=== Confluence 自動填表機 (GitHub Actions Headless V50.15 全週合併版) ===")
+    print("=== Confluence 自動填表機 (GitHub Actions Headless V50.16 Confluence API v2) ===")
     run_sync_logic()
+    if SYNC_RESULT["status"] == "error":
+        sys.exit(1)
