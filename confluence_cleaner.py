@@ -22,20 +22,32 @@ if not RAW_URL or not USERNAME or not API_TOKEN:
 parsed = urlparse(RAW_URL)
 HOST_URL = f"{parsed.scheme}://{parsed.netloc}"
 API_ENDPOINT = f"{HOST_URL}/wiki/rest/api/content"
+# v1 的 content 讀取/更新端點已被移除 (HTTP 410)；CQL 搜尋 v2 沒有對應，仍用 v1，其餘走 v2。
+CONF_V2 = f"{HOST_URL}/wiki/api/v2"
 
 def get_headers():
     return {"Content-Type": "application/json"}
+
+def get_page_with_view(page_id):
+    """v2 一次只能取一種 body-format，分別取 storage 與 view 後合併。"""
+    page = None
+    for fmt in ('storage', 'view'):
+        r = requests.get(f"{CONF_V2}/pages/{page_id}", auth=HTTPBasicAuth(USERNAME, API_TOKEN),
+                         params={'body-format': fmt}, timeout=60)
+        r.raise_for_status()
+        data = r.json()
+        if page is None:
+            page = data
+        else:
+            page['body'][fmt] = data['body'][fmt]
+    return page
 
 # --- 1. 搜尋週報 ---
 def find_latest_report():
     if MASTER_PAGE_ID:
         print(f"🎯 偵測到 MASTER_PAGE_ID ({MASTER_PAGE_ID})")
-        url = f"{API_ENDPOINT}/{MASTER_PAGE_ID}"
-        params = {'expand': 'body.view,body.storage,version'}
         try:
-            r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
-            r.raise_for_status()
-            return r.json()
+            return get_page_with_view(MASTER_PAGE_ID)
         except Exception as e:
             print(f"❌ 讀取失敗: {e}")
             sys.exit(1)
@@ -43,15 +55,15 @@ def find_latest_report():
     print("🔍 正在搜尋最新週報...")
     cql = 'type=page AND title ~ "WeeklyReport*" ORDER BY created DESC'
     url = f"{API_ENDPOINT}/search"
-    params = {'cql': cql, 'limit': 1, 'expand': 'body.view,body.storage,version'}
-    r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
+    params = {'cql': cql, 'limit': 1}
+    r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params, timeout=30)
     r.raise_for_status()
     results = r.json().get('results', [])
     if not results:
         print("⚠️ 錯誤：找不到週報")
         sys.exit(1)
     print(f"✅ 搜尋成功: {results[0]['title']}")
-    return results[0]
+    return get_page_with_view(results[0]['id'])
 
 def resolve_real_page_id(href_link):
     if not href_link: return None
@@ -103,21 +115,19 @@ def extract_all_project_links(report_body):
     return project_targets
 
 def get_page_by_id(page_id):
-    url = f"{API_ENDPOINT}/{page_id}"
-    params = {'expand': 'body.storage,version'}
-    r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
+    url = f"{CONF_V2}/pages/{page_id}"
+    params = {'body-format': 'storage'}
+    r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params, timeout=30)
     return r.json() if r.status_code == 200 else None
 
 def get_page_by_title(title):
-    url = f"{API_ENDPOINT}"
-    params = {'title': title, 'expand': 'body.storage,version'}
-    r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
-    res = r.json().get('results', [])
-    if res: return res[0]
-    if not title.startswith("WeeklyStatus_"):
-        print(f"   嘗試補全標題: WeeklyStatus_{title}")
-        r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params={'title': f"WeeklyStatus_{title}", 'expand': 'body.storage,version'})
-        res = r.json().get('results', [])
+    url = f"{CONF_V2}/pages"
+    for t in [title] + ([] if title.startswith("WeeklyStatus_") else [f"WeeklyStatus_{title}"]):
+        if t != title:
+            print(f"   嘗試補全標題: {t}")
+        r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN),
+                         params={'title': t, 'body-format': 'storage', 'limit': 1}, timeout=30)
+        res = r.json().get('results', []) if r.status_code == 200 else []
         if res: return res[0]
     return None
 
@@ -329,14 +339,18 @@ def update_main_report_summary(main_report_data, summary_data):
         cursor.insert_after(spacer); cursor = spacer
 
     print(f"💾 儲存主週報...")
-    url = f"{API_ENDPOINT}/{main_report_data['id']}"
+    url = f"{CONF_V2}/pages/{main_report_data['id']}"
     payload = {
-        "version": {"number": main_report_data['version']['number'] + 1, "minorEdit": True},
+        "id": main_report_data['id'],
+        "status": "current",
         "title": main_report_data['title'],
-        "type": "page",
-        "body": {"storage": {"value": str(soup), "representation": "storage"}}
+        "body": {"representation": "storage", "value": str(soup)},
+        "version": {"number": main_report_data['version']['number'] + 1, "message": "Confluence Cleaner summary"},
     }
-    requests.put(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), headers=get_headers(), data=json.dumps(payload)).raise_for_status()
+    r = requests.put(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), headers=get_headers(), data=json.dumps(payload), timeout=60)
+    if not r.ok:
+        print(f"❌ 儲存主週報失敗: {r.status_code} {r.text[:300]}")
+    r.raise_for_status()
     print("✅ 主週報更新成功！")
 
 def main():

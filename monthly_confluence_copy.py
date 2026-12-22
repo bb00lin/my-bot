@@ -23,7 +23,8 @@ if not RAW_URL or not USERNAME or not API_TOKEN:
 
 parsed_url = urlparse(RAW_URL)
 BASE_URL = f"{parsed_url.scheme}://{parsed_url.netloc}"
-API_ENDPOINT = f"{BASE_URL}/wiki/rest/api/content"
+# Confluence REST v1 的 content 端點已被 Atlassian 移除 (HTTP 410)，改用 v2。
+CONF_V2 = f"{BASE_URL}/wiki/api/v2"
 
 def get_headers():
     return {"Content-Type": "application/json"}
@@ -33,11 +34,11 @@ def get_headers():
 # ==========================================
 
 def get_page_by_id(page_id):
-    """透過 ID 取得完整頁面內容"""
-    url = f"{API_ENDPOINT}/{page_id}"
-    params = {'expand': 'body.storage,version,ancestors,space'}
+    """透過 ID 取得完整頁面內容（含 storage 內文、spaceId、parentId）"""
+    url = f"{CONF_V2}/pages/{page_id}"
+    params = {'body-format': 'storage'}
     try:
-        r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
+        r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params, timeout=30)
         r.raise_for_status()
         return r.json()
     except Exception as e:
@@ -45,11 +46,11 @@ def get_page_by_id(page_id):
     return None
 
 def get_page_id_by_title(title):
-    """透過標題搜尋 ID"""
-    url = f"{API_ENDPOINT}"
-    params = {'title': title, 'expand': 'body.storage,version,ancestors'}
+    """透過標題搜尋頁面"""
+    url = f"{CONF_V2}/pages"
+    params = {'title': title, 'limit': 1}
     try:
-        r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
+        r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params, timeout=30)
         r.raise_for_status()
         results = r.json().get('results', [])
         if results: return results[0]
@@ -58,16 +59,20 @@ def get_page_id_by_title(title):
     return None
 
 def get_child_pages(parent_id):
-    """取得所有子頁面"""
-    url = f"{API_ENDPOINT}/{parent_id}/child/page"
-    params = {'limit': 100, 'expand': 'version'} 
+    """取得所有子頁面（自動翻頁）"""
+    out = []
+    url = f"{CONF_V2}/pages/{parent_id}/children?limit=250"
     try:
-        r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
-        r.raise_for_status()
-        return r.json().get('results', [])
+        while url:
+            r = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), timeout=30)
+            r.raise_for_status()
+            data = r.json()
+            out.extend(data.get('results', []))
+            nxt = (data.get('_links') or {}).get('next')
+            url = f"{BASE_URL}{nxt}" if nxt else None
     except Exception as e:
         print(f"❌ 取得子頁面失敗: {e}")
-        return []
+    return out
 
 def find_latest_monthly_page():
     print(f"🔍 正在搜尋父頁面: {PARENT_PAGE_TITLE}...")
@@ -183,44 +188,32 @@ def create_new_month_page(latest_page):
     new_body = process_content_all(original_body)
 
     # 取得父層 ID
-    if latest_page.get('ancestors'):
-        parent_id = latest_page['ancestors'][-1]['id']
-    else:
+    parent_id = latest_page.get('parentId')
+    if not parent_id:
         p_page = get_page_id_by_title(PARENT_PAGE_TITLE)
         parent_id = p_page['id']
 
     payload = {
-        "type": "page",
+        "spaceId": latest_page['spaceId'],
+        "status": "current",
         "title": next_title,
-        "ancestors": [{"id": parent_id}],
-        "space": {"key": latest_page['space']['key']},
-        "body": {
-            "storage": {
-                "value": new_body,
-                "representation": "storage"
-            }
-        },
-        # 【不通知追蹤者設定】
-        "version": {
-            "number": 1,
-            "minorEdit": True
-        },
-        "status": "current"
+        "parentId": parent_id,
+        "body": {"representation": "storage", "value": new_body},
     }
 
     try:
         response = requests.post(
-            API_ENDPOINT, 
+            f"{CONF_V2}/pages",
             auth=HTTPBasicAuth(USERNAME, API_TOKEN),
             headers=get_headers(),
-            data=json.dumps(payload)
+            data=json.dumps(payload),
+            timeout=60,
         )
         response.raise_for_status()
         
         data = response.json()
-        base_url = BASE_URL.rstrip('/')
-        link_suffix = data['_links']['webui']
-        full_link = f"{base_url}/wiki{link_suffix}" if not link_suffix.startswith('/wiki') else f"{base_url}{link_suffix}"
+        links = data.get('_links') or {}
+        full_link = f"{links.get('base') or BASE_URL.rstrip('/') + '/wiki'}{links.get('webui', '')}"
         
         print(f"🎉 成功建立！連結: {full_link}")
 

@@ -21,21 +21,35 @@ if not RAW_URL or not USERNAME or not API_TOKEN:
 parsed = urlparse(RAW_URL)
 BASE_URL = f"{parsed.scheme}://{parsed.netloc}"
 API_ENDPOINT = f"{BASE_URL}/wiki/rest/api/content"
+# v1 的 content 讀取/建立端點陸續被移除 (HTTP 410)；CQL 搜尋 v2 沒有對應，仍用 v1，其餘走 v2。
+CONF_V2 = f"{BASE_URL}/wiki/api/v2"
+
+
+def page_exists(title):
+    r = requests.get(f"{CONF_V2}/pages", auth=HTTPBasicAuth(USERNAME, API_TOKEN),
+                     params={'title': title, 'limit': 1}, timeout=30)
+    r.raise_for_status()
+    return bool(r.json().get('results'))
+
 
 def find_latest_report():
     print("🔍 正在搜尋最新週報...")
     cql = 'type=page AND title ~ "WeeklyReport*" ORDER BY created DESC'
     url = f"{API_ENDPOINT}/search"
-    params = {'cql': cql, 'limit': 1, 'expand': 'body.storage,ancestors,space'}
+    params = {'cql': cql, 'limit': 1}
     
     try:
-        response = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params)
+        response = requests.get(url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=params, timeout=30)
         response.raise_for_status()
         results = response.json().get('results', [])
         if not results:
             print("⚠️ 找不到任何基準週報。")
             sys.exit(1)
-        latest = results[0]
+        page_id = results[0]['id']
+        r = requests.get(f"{CONF_V2}/pages/{page_id}", auth=HTTPBasicAuth(USERNAME, API_TOKEN),
+                         params={'body-format': 'storage'}, timeout=30)
+        r.raise_for_status()
+        latest = r.json()
         print(f"✅ 找到基準週報: {latest['title']} (ID: {latest['id']})")
         return latest
     except Exception as e:
@@ -110,10 +124,7 @@ def create_new_report(latest_page):
     new_title = f"WeeklyReport_{next_filename}"
     print(f"📄 準備建立新頁面: {new_title}")
     
-    check_url = f"{API_ENDPOINT}/search"
-    check_params = {'cql': f'title = "{new_title}"'}
-    check_resp = requests.get(check_url, auth=HTTPBasicAuth(USERNAME, API_TOKEN), params=check_params)
-    if check_resp.json().get('results'):
+    if page_exists(new_title):
         print(f"⚠️ 跳過：頁面 '{new_title}' 已經存在！")
         return
 
@@ -132,36 +143,30 @@ def create_new_report(latest_page):
             
     new_body = str(soup)
 
-    ancestors = []
-    if latest_page.get('ancestors'):
-        ancestors.append({'id': latest_page['ancestors'][-1]['id']})
-    
     payload = {
+        "spaceId": latest_page['spaceId'],
+        "status": "current",
         "title": new_title,
-        "type": "page",
-        "space": {"key": latest_page['space']['key']},
-        "ancestors": ancestors,
-        "body": {
-            "storage": {
-                "value": new_body,
-                "representation": "storage"
-            }
-        }
+        "body": {"representation": "storage", "value": new_body},
     }
+    if latest_page.get('parentId'):
+        payload["parentId"] = latest_page['parentId']
     
     # 發送請求建立頁面
     try:
         response = requests.post(
-            API_ENDPOINT, 
+            f"{CONF_V2}/pages",
             auth=HTTPBasicAuth(USERNAME, API_TOKEN),
             headers={"Content-Type": "application/json"},
-            data=json.dumps(payload)
+            data=json.dumps(payload),
+            timeout=60,
         )
         response.raise_for_status()
         data = response.json()
         new_page_id = str(data['id']) # 取得新頁面的 ID
-        webui = data['_links']['webui']
-        link = f"{BASE_URL}/wiki{webui}" if not webui.startswith('/wiki') else f"{BASE_URL}{webui}"
+        links = data.get('_links') or {}
+        webui = links.get('webui', '')
+        link = f"{links.get('base') or BASE_URL + '/wiki'}{webui}"
         
         print(f"🎉 成功建立新週報！(表格排版已完整保留，舊日誌區塊已清空)")
         print(f"🌐 頁面連結: {link}")
